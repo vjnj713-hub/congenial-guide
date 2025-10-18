@@ -1,0 +1,116 @@
+name: BlazePC RDP (No Discord)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 */6 * * *"  # Every 6 hours
+
+jobs:
+  blaze-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    env:
+      TS_HOSTNAME: BlazePC
+      RDP_USER: BlazePC
+
+    steps:
+      - name: Configure Remote Desktop
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" || $true
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+          Restart-Service -Name TermService -Force
+
+      - name: Create/Update BlazePC User
+        run: |
+          $user = "$env:RDP_USER"
+          $pwdPlain = "${{ secrets.RDP_PASSWORD }}"
+          if (-not $pwdPlain -or $pwdPlain -eq "") { exit 1 }
+          $securePass = ConvertTo-SecureString $pwdPlain -AsPlainText -Force
+
+          if (Get-LocalUser -Name $user -ErrorAction SilentlyContinue) {
+              $u = [ADSI]"WinNT://./$user,user"
+              $u.SetPassword($pwdPlain)
+          } else {
+              New-LocalUser -Name $user -Password $securePass -AccountNeverExpires -PasswordNeverExpires
+          }
+
+          Add-LocalGroupMember -Group "Administrators" -Member $user -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $user -ErrorAction SilentlyContinue
+          echo "RDP_PASS=$pwdPlain" >> $env:GITHUB_ENV
+
+      - name: Install Tailscale
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath -UseBasicParsing
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Establish Tailscale Connection
+        run: |
+          $authKey = "${{ secrets.TAILSCALE_AUTH_KEY }}"
+          if (-not $authKey -or $authKey -eq "") { exit 1 }
+          $exe = Join-Path $env:ProgramFiles "Tailscale\tailscale.exe"
+          & $exe up --authkey=$authKey --hostname=$env:TS_HOSTNAME
+
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 20) {
+              Start-Sleep -Seconds 3
+              $raw = & $exe ip -4 2>$null
+              if ($raw) { $tsIP = ($raw -split "`n" | Where-Object { $_ -match '\d+\.\d+\.\d+\.\d+' }) -join "," }
+              $retries++
+          }
+
+          if (-not $tsIP) { exit 1 }
+          echo "TS_IP=$tsIP" >> $env:GITHUB_ENV
+          Write-Host "Tailscale IP: $tsIP"
+
+      - name: Gather System Info
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $mem = Get-CimInstance Win32_ComputerSystem
+          $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+          $uptime = (Get-Date) - $os.LastBootUpTime
+
+          $sys = @{
+              OS=$os.Caption
+              Version=$os.Version
+              Uptime=$uptime.ToString()
+              CPU=$cpu.Name
+              CPU_Cores=$cpu.NumberOfCores
+              CPU_Logical=$cpu.NumberOfLogicalProcessors
+              RAM_TotalMB=[math]::Round($mem.TotalPhysicalMemory/1MB,2)
+              RAM_FreeMB=[math]::Round((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory/1024,2)
+              Disk_SizeGB=[math]::Round($disk.Size/1GB,2)
+              Disk_FreeGB=[math]::Round($disk.FreeSpace/1GB,2)
+          }
+
+          $json = $sys | ConvertTo-Json -Compress
+          echo "SYS_INFO=$json" >> $env:GITHUB_ENV
+          Write-Host "System info collected."
+
+      - name: Verify RDP Port
+        run: |
+          $test = Test-NetConnection -ComputerName $env:TS_IP -Port 3389 -WarningAction SilentlyContinue
+          echo "RDP_REACHABLE=$($test.TcpTestSucceeded)" >> $env:GITHUB_ENV
+          Write-Host "RDP reachable: $($test.TcpTestSucceeded)"
+
+      - name: Keep BlazePC RDP Active
+        run: |
+          Write-Host "`n=== BlazePC RDP DETAILS ==="
+          Write-Host "Hostname: $env:TS_HOSTNAME"
+          Write-Host "Tailscale IP: $env:TS_IP"
+          Write-Host "Username: $env:RDP_USER"
+          Write-Host "Password: $env:RDP_PASS"
+          Write-Host "System Info JSON: $env:SYS_INFO"
+          Write-Host "============================`n"
+          while ($true) {
+              Write-Host "[$(Get-Date)] BlazePC RDP running..."
+              Start-Sleep -Seconds 300
+          }
